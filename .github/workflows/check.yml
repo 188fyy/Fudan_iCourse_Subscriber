@@ -6,12 +6,56 @@ on:
     # 设计这个奇怪的时间是为了避免整点时的github队列峰值，避免排队过久。
     - cron: "37 11 * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Run mode
+        type: choice
+        default: manual
+        options: [manual, daily, probe]
+
+run-name: ${{ inputs.mode == 'probe' && 'iCourse scheduler probe' || 'iCourse Check' }}
+
+concurrency:
+  group: icourse-check-${{ inputs.mode == 'probe' && 'probe' || 'production' }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
+  schedule-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run_check: ${{ steps.decide.outputs.run_check }}
+    steps:
+      - name: Check the current 19:37 Beijing time slot
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.mode || 'daily' }}
+        run: |
+          set -euo pipefail
+          run_check=true
+          if [[ "$MODE" != manual ]]; then
+            # A delayed native schedule and the independent dispatch share one slot.
+            now=$(date -u +%s)
+            slot=$(( (now - 41820) / 86400 * 86400 + 41820 ))
+            since=$(date -u -d "@$slot" +%FT%TZ)
+            previous=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs" \
+              -f branch=main -f status=success -f "created=>=$since" -F per_page=100 \
+              --jq '[.workflow_runs[] | select(.display_title == "iCourse Check")] | length')
+            echo "Mode=$MODE slot=$since prior successful checks=$previous"
+            if [[ "$MODE" == probe || "$previous" -gt 0 ]]; then
+              run_check=false
+            fi
+          fi
+          echo "run_check=$run_check" >> "$GITHUB_OUTPUT"
+
   check:
+    needs: schedule-gate
+    if: needs.schedule-gate.outputs.run_check == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 360
 
